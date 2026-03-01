@@ -8,6 +8,11 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+try:
+    import tkinter as tk
+except Exception:
+    tk = None
+
 import cv2
 import mss
 import numpy as np
@@ -38,6 +43,107 @@ SURE_SHOT_PATTERNS = [
 ]
 
 PASSWORD_KEYWORD_PATTERN = re.compile(r"\b(passw[o0]rd|passv?ord|passwd|pwd)\b", re.IGNORECASE)
+
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_TOPMOST = 0x00000008
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+class LiveMaskOverlay:
+    def __init__(self, monitor: Dict):
+        self.monitor = monitor
+        self.enabled = False
+        self._root = None
+        self._canvas = None
+        self._transparent_key = "#00ff00"
+
+        if os.name != "nt" or tk is None:
+            return
+
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.overrideredirect(True)
+            root.configure(bg=self._transparent_key)
+            root.attributes("-topmost", True)
+            root.attributes("-transparentcolor", self._transparent_key)
+
+            width = max(1, int(monitor.get("width", 1)))
+            height = max(1, int(monitor.get("height", 1)))
+            left = int(monitor.get("left", 0))
+            top = int(monitor.get("top", 0))
+            root.geometry(f"{width}x{height}+{left}+{top}")
+
+            canvas = tk.Canvas(root, bg=self._transparent_key, highlightthickness=0, bd=0)
+            canvas.pack(fill="both", expand=True)
+
+            root.deiconify()
+            root.update_idletasks()
+
+            hwnd = root.winfo_id()
+            user32 = ctypes.windll.user32
+            current_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(
+                hwnd,
+                GWL_EXSTYLE,
+                current_style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            )
+            try:
+                user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+            except Exception:
+                pass
+
+            self._root = root
+            self._canvas = canvas
+            self.enabled = True
+        except Exception as exc:
+            print(f"Overlay disabled: {str(exc)[:120]}")
+
+    def set_rects(self, rects: List[Tuple[int, int, int, int]], debug: bool = False):
+        if not self.enabled or not self._canvas:
+            return
+        self._canvas.delete("mask")
+        for x, y, w, h in rects:
+            self._canvas.create_rectangle(
+                x,
+                y,
+                x + w,
+                y + h,
+                fill="black",
+                outline="black",
+                tags="mask",
+            )
+            if debug:
+                self._canvas.create_rectangle(
+                    x,
+                    y,
+                    x + w,
+                    y + h,
+                    outline="red",
+                    width=2,
+                    tags="mask",
+                )
+
+    def pulse(self):
+        if not self.enabled or not self._root:
+            return
+        try:
+            self._root.update_idletasks()
+            self._root.update()
+        except tk.TclError:
+            self.enabled = False
+
+    def close(self):
+        if not self._root:
+            return
+        try:
+            self._root.destroy()
+        except tk.TclError:
+            pass
+        self.enabled = False
 
 
 def safe_json_extract(raw: str) -> Optional[Dict]:
@@ -325,6 +431,21 @@ def sanitize_transcript(items: List[OCRItem], sensitive_ids: set) -> str:
     return " ".join(chunks)
 
 
+def summarize_sensitive_items(items: List[OCRItem], sensitive_ids: set) -> List[str]:
+    summary = []
+    seen = set()
+    for item in items:
+        if item.id not in sensitive_ids:
+            continue
+        label = item.label or "SENSITIVE"
+        key = (label, item.text)
+        if key in seen:
+            continue
+        seen.add(key)
+        summary.append(f"{label}: {item.text[:48]}")
+    return summary[:5]
+
+
 def draw_text_block(frame: np.ndarray, lines: List[str], origin: Tuple[int, int], color=(255, 255, 255), bg=(20, 20, 20)):
     x, y = origin
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -436,6 +557,16 @@ def main():
         help="Monitor index for screen capture (1..N for physical monitor, 0 for all monitors)",
     )
     parser.add_argument("--tesseract-cmd", default="", help="Optional explicit tesseract executable path")
+    parser.add_argument(
+        "--live-overlay",
+        action="store_true",
+        help="Draw masking rectangles on a transparent always-on-top desktop overlay (Windows screen capture only)",
+    )
+    parser.add_argument(
+        "--overlay-debug",
+        action="store_true",
+        help="Draw a red outline around each live overlay mask rectangle for alignment debugging",
+    )
     args = parser.parse_args()
 
     if args.tesseract_cmd.strip():
@@ -465,8 +596,10 @@ def main():
             f"width={selected_monitor.get('width')}",
             f"height={selected_monitor.get('height')}",
         )
+    else:
+        selected_monitor = None
 
-    shield_on = True
+    shield_on = False
     risk_level = "LOW"
     overlay_message = ""
     overlay_until = 0.0
@@ -481,6 +614,13 @@ def main():
 
     window_name = "Screen Privacy Agent"
     gui_enabled = init_display(window_name, force_headless=args.headless)
+    live_overlay = None
+    if args.live_overlay and source_kind == "screen" and selected_monitor:
+        live_overlay = LiveMaskOverlay(selected_monitor)
+        if live_overlay.enabled:
+            print("Live overlay enabled")
+        else:
+            print("Live overlay requested but unavailable")
     last_console_status_ts = 0.0
 
     while True:
@@ -526,30 +666,32 @@ def main():
                 events.appendleft("Model parse fallback active")
 
         display = frame.copy()
-        masked_count = 0
-        if shield_on:
-            for item in latest_items:
-                if item.id in latest_sensitive_ids:
-                    x, y, w, h = item.bbox
-                    cv2.rectangle(display, (x, y), (x + w, y + h), (0, 0, 0), -1)
-                    masked_count += 1
+        marked_count = len(latest_sensitive_ids)
+        marked_summary = summarize_sensitive_items(latest_items, latest_sensitive_ids)
 
-        hud_color = (0, 255, 0) if shield_on else (0, 165, 255)
+        if live_overlay:
+            live_overlay.set_rects([], debug=args.overlay_debug)
+            live_overlay.pulse()
+
+        hud_color = (0, 200, 255) if marked_count else (0, 255, 0)
         risk_color = (0, 220, 0) if risk_level == "LOW" else ((0, 180, 255) if risk_level == "MEDIUM" else (0, 0, 255))
 
         hud_lines = [
-            f"Shield: {'ON' if shield_on else 'OFF'}",
+            "Masking: OFF (warn only)",
             f"Risk: {risk_level}",
-            f"Masked: {masked_count}",
+            f"Marked: {marked_count}",
             f"Source: {source_kind}",
             f"Local mode: internet not required",
         ]
         draw_text_block(display, hud_lines, (12, 26), color=(255, 255, 255), bg=(30, 30, 30))
-        cv2.putText(display, f"Shield {'ON' if shield_on else 'OFF'}", (14, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, hud_color, 2, cv2.LINE_AA)
+        cv2.putText(display, "Warn only", (14, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, hud_color, 2, cv2.LINE_AA)
         cv2.putText(display, f"Risk {risk_level}", (160, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, risk_color, 2, cv2.LINE_AA)
 
         log_lines = ["Events:"] + list(events)[:5]
         draw_text_block(display, log_lines, (12, max(110, display.shape[0] - 120)), color=(220, 220, 220), bg=(22, 22, 22))
+        if marked_summary:
+            warn_lines = ["Warning: Sensitive content detected"] + marked_summary
+            draw_text_block(display, warn_lines, (12, 120), color=(255, 230, 230), bg=(60, 0, 0))
 
         if time.time() < overlay_until and overlay_message:
             overlay_color = (0, 0, 255) if overlay_message.startswith("BLOCKED") else (0, 255, 0)
@@ -580,9 +722,6 @@ def main():
                 break
             if key == ord("x"):
                 break
-            if key == ord("s"):
-                shield_on = not shield_on
-                events.appendleft(f"Shield {'ON' if shield_on else 'OFF'}")
             if key == ord("a"):
                 transcript = " ".join(item.text for item in latest_items)
                 sanitized = sanitize_transcript(latest_items, latest_sensitive_ids)
@@ -603,9 +742,11 @@ def main():
         else:
             if now - last_console_status_ts >= 2.0:
                 print(
-                    f"risk={risk_level} masked={masked_count} ocr_items={latest_ocr_count} "
-                    f"source={source_kind} shield={'ON' if shield_on else 'OFF'}"
+                    f"risk={risk_level} marked={marked_count} ocr_items={latest_ocr_count} "
+                    f"source={source_kind} mode=warn-only"
                 )
+                if marked_summary:
+                    print("marked_items=" + " | ".join(marked_summary))
                 if last_ocr_error:
                     print(f"ocr_error={last_ocr_error}")
                 last_console_status_ts = now
@@ -617,6 +758,8 @@ def main():
         source_obj.close()
     if gui_enabled:
         cv2.destroyAllWindows()
+    if live_overlay:
+        live_overlay.close()
 
 
 if __name__ == "__main__":
